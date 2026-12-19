@@ -1,0 +1,18 @@
+# Secrets & Runtime Data (NEVER commit)
+data/
+config.json
+tokens.json
+sessions.json
+traces.json
+*.pid
+*.key
+*.pem
+.env
+.env.*
+
+# Dependencies & Build Cache
+node_modules/
+*.bundle.js
+*.log
+.DS_Store
+Thumbs.db
