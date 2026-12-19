@@ -47,6 +47,13 @@ interface StageWeights {
   review: number;
 }
 
+interface SwarmPreferences {
+  enabled: boolean;
+  maxWriters: number;
+  maxReviewers: number;
+  autoReview: boolean;
+}
+
 interface Preferences {
   enabled: boolean;
   activationMode: 'mention' | 'auto';
@@ -58,6 +65,9 @@ interface Preferences {
   defaultThinking: boolean;
   defaultMaxSteps: number;
   customInstructions: string;
+  allowRunCheck: boolean;
+  autoCompact: boolean;
+  swarm: SwarmPreferences;
 }
 
 interface StatusPayload {
@@ -87,6 +97,9 @@ const DEFAULT_PREFS: Preferences = {
   defaultThinking: true,
   defaultMaxSteps: 30,
   customInstructions: '',
+  allowRunCheck: false,
+  autoCompact: true,
+  swarm: { enabled: true, maxWriters: 3, maxReviewers: 1, autoReview: true },
 };
 
 interface WeightPreset {
@@ -200,6 +213,15 @@ function hydrateFromStatus(st: StatusPayload) {
     coding: Number.isFinite(Number(sw.coding)) ? Math.round(Number(sw.coding)) : merged.deepseekWorkWeight,
     debugging: Number.isFinite(Number(sw.debugging)) ? Math.round(Number(sw.debugging)) : merged.deepseekWorkWeight,
     review: Number.isFinite(Number(sw.review)) ? Math.round(Number(sw.review)) : merged.deepseekWorkWeight,
+  };
+  merged.allowRunCheck = Boolean(merged.allowRunCheck);
+  merged.autoCompact = merged.autoCompact !== false;
+  const rawSwarm = (merged.swarm && typeof merged.swarm === 'object' ? merged.swarm : {}) as Partial<SwarmPreferences>;
+  merged.swarm = {
+    enabled: rawSwarm.enabled !== false,
+    maxWriters: Math.min(4, Math.max(1, Math.round(Number(rawSwarm.maxWriters) || 3))),
+    maxReviewers: Math.min(2, Math.max(1, Math.round(Number(rawSwarm.maxReviewers) || 1))),
+    autoReview: rawSwarm.autoReview !== false,
   };
   state.prefs = merged;
   state.draftModel = st.defaultModel || 'deepseek-flash';
@@ -431,6 +453,56 @@ function render() {
         <section class="card">
           <div class="section-head">
             <div>
+              <h3>DeepSeek Swarm 多 Agent 协作（多写少测）</h3>
+              <p class="section-sub">多个 Worker 按不重叠路径锁并行编写不同模块，最后由 1–2 个集中审测 Agent 统一把关</p>
+            </div>
+            <label class="mini-switch">
+              <input type="checkbox" id="swarm-enabled-chk" ${p.swarm.enabled ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="${p.swarm.enabled ? '' : 'swarm-disabled'}">
+            <div class="row-between" style="margin-bottom:10px">
+              <span class="swarm-topo-pill">多对一拓扑 · 最多 ${p.swarm.maxWriters} 并行写 → ${p.swarm.maxReviewers} 集中审测</span>
+            </div>
+
+            <div class="grid-two">
+              <div class="field">
+                <label>并行编写 Worker 上限 (1–4)</label>
+                <div class="preset-chips">
+                  ${[1, 2, 3, 4]
+                    .map((n) => `<button type="button" class="chip-btn swarm-writer-btn ${p.swarm.maxWriters === n ? 'active' : ''}" data-swarm-writers="${n}">${n} 个</button>`)
+                    .join('')}
+                </div>
+              </div>
+
+              <div class="field">
+                <label>集中审测 Agent 数量 (1–2)</label>
+                <div class="preset-chips">
+                  ${[1, 2]
+                    .map((n) => `<button type="button" class="chip-btn swarm-reviewer-btn ${p.swarm.maxReviewers === n ? 'active' : ''}" data-swarm-reviewers="${n}">${n} 个</button>`)
+                    .join('')}
+                </div>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <div>
+                <div class="toggle-title">写完自动触发集中审测</div>
+                <div class="toggle-sub">并行编写完成后自动汇总改动交给只读审测 Agent 查跨模块集成与边界问题</div>
+              </div>
+              <label class="mini-switch">
+                <input type="checkbox" id="swarm-autoreview-chk" ${p.swarm.autoReview ? 'checked' : ''} />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="section-head">
+            <div>
               <h3>模型与执行预算</h3>
               <p class="section-sub">配置默认模型、Pro 升级策略与步数上限</p>
             </div>
@@ -472,6 +544,28 @@ function render() {
             </div>
             <label class="mini-switch">
               <input type="checkbox" id="thinking-chk" ${p.defaultThinking ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">允许受控自检命令 (run_check)</div>
+              <div class="toggle-sub">只读 Git 感知已默认启用；开启后允许 DeepSeek 运行白名单测试 / 类型检查（禁止 shell 注入）</div>
+            </div>
+            <label class="mini-switch">
+              <input type="checkbox" id="run-check-chk" ${p.allowRunCheck ? 'checked' : ''} />
+              <span class="slider"></span>
+            </label>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <div class="toggle-title">长任务缓存友好压缩 + 断点续跑</div>
+              <div class="toggle-sub">超过水位线时一次性折叠旧读取以保留前缀缓存命中，并持久化 session_id 支持续跑</div>
+            </div>
+            <label class="mini-switch">
+              <input type="checkbox" id="auto-compact-chk" ${p.autoCompact ? 'checked' : ''} />
               <span class="slider"></span>
             </label>
           </div>
@@ -620,6 +714,49 @@ function render() {
     state.dirty = true;
   });
 
+  document.getElementById('run-check-chk')?.addEventListener('change', (e) => {
+    state.prefs.allowRunCheck = (e.target as HTMLInputElement).checked;
+    state.dirty = true;
+  });
+
+  document.getElementById('auto-compact-chk')?.addEventListener('change', (e) => {
+    state.prefs.autoCompact = (e.target as HTMLInputElement).checked;
+    state.dirty = true;
+  });
+
+  document.getElementById('swarm-enabled-chk')?.addEventListener('change', (e) => {
+    state.prefs.swarm.enabled = (e.target as HTMLInputElement).checked;
+    state.dirty = true;
+    render();
+  });
+
+  document.getElementById('swarm-autoreview-chk')?.addEventListener('change', (e) => {
+    state.prefs.swarm.autoReview = (e.target as HTMLInputElement).checked;
+    state.dirty = true;
+  });
+
+  document.querySelectorAll('.swarm-writer-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const n = Number((btn as HTMLElement).dataset.swarmWriters);
+      if (n >= 1 && n <= 4) {
+        state.prefs.swarm.maxWriters = n;
+        state.dirty = true;
+        render();
+      }
+    });
+  });
+
+  document.querySelectorAll('.swarm-reviewer-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const n = Number((btn as HTMLElement).dataset.swarmReviewers);
+      if (n >= 1 && n <= 2) {
+        state.prefs.swarm.maxReviewers = n;
+        state.dirty = true;
+        render();
+      }
+    });
+  });
+
   const syncOverallUI = (v: number) => {
     const agy = 100 - v;
     const pill = document.getElementById('weight-pill');
@@ -702,12 +839,12 @@ function render() {
     state.dirty = true;
     const badge = document.getElementById('steps-val');
     if (badge) badge.textContent = `${v} 步`;
-    document.querySelectorAll('.chip-btn').forEach((c) => {
+    document.querySelectorAll('.chip-btn[data-step]').forEach((c) => {
       c.classList.toggle('active', Number((c as HTMLElement).dataset.step) === v);
     });
   });
 
-  document.querySelectorAll('.chip-btn').forEach((btn) => {
+  document.querySelectorAll('.chip-btn[data-step]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const n = Number((btn as HTMLElement).dataset.step);
       state.prefs.defaultMaxSteps = n;

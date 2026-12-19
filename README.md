@@ -18,7 +18,9 @@
 A custom **Google Antigravity** MCP App & Agent plugin that turns your own **DeepSeek API** (`platform.deepseek.com`) into a real co-coding partner inside Antigravity—complete with an in-window **Control Center**, live `rules/AGENTS.md` policy sync, and an autonomous workspace-scoped coding agent.
 
 ### Key Features
-- **Autonomous Workspace Co-Coding (`deepseek_agent`):** Multi-step tool-calling loop (`list_files`, `read_file`, `search_files`, `write_file`, `edit_file`) strictly jailed inside the target workspace directory, with atomic JSON writes, multi-match edit protection, and full-run token/cache-hit aggregation (up to 80 steps).
+- **Many-to-One DeepSeek Swarm (`deepseek_swarm`):** Fan out up to **4 parallel writer workers** with strictly non-overlapping `allowed_paths` write locks so independent modules are coded concurrently without conflicts, then consolidate verification in **1–2 centralized read-only reviewer/tester agents**.
+- **Closed-Loop Workspace Co-Coding (`deepseek_agent`):** Multi-step tool loop (`list_files`, `read_file` with total line count, `search_files` with glob/regex, read-only `git_inspect`, `write_file`, strict `edit_file`, `multi_edit`, `move_file`, `delete_file`, plus optional Control Center–gated allowlisted `run_check`), transient retry backoff, and full-run token/cache-hit aggregation (up to 80 steps).
+- **Cache-Friendly Compaction & Session Resume:** Strictly append-only until crossing the context watermark to maximize DeepSeek Prefix KV Cache hits, plus persistent `session_id` checkpoints with automatic external-edit drift detection.
 - **DeepSeek V4.1 Flash Ready:** Defaults to `deepseek-flash` (DeepSeek V4.1 Flash) with optional **Thinking Mode** (`thinking: { type: "enabled" }`), live `GET /models` discovery (including `deepseek-v4-pro`), and custom model ID support.
 - **In-Window Control Center (`panel.html`):**
   - **Master Switch:** Pause or resume DeepSeek collaboration in one click without disabling the plugin.
@@ -65,7 +67,9 @@ npm run build
 这是一个为 **Google Antigravity** 打造的 **DeepSeek 协作编码插件与控制中心**，使用你自己的官方 DeepSeek API Key（`platform.deepseek.com`），让 **DeepSeek V4.1 Flash (`deepseek-flash`)** 与 **DeepSeek V4 Pro (`deepseek-v4-pro`)** 直接融入 Antigravity 的编码工作流，而不是停留在单独的聊天窗口里。
 
 ### 核心特性
-- **真正的联合编码代理（`deepseek_agent`）：** 内置多步工具调用循环（`list_files`、`read_file`、`search_files`、`write_file`、`edit_file`），严格限定在指定工作区目录内运行；支持原子写入、多处匹配防误改、全流程 Token 与缓存命中统计，单次最高支持 80 步。
+- **多对一 DeepSeek Swarm（`deepseek_swarm`）：** 支持最多 **4 个并行编写 Worker** 按严格不重叠的 `allowed_paths` 写路径锁并发开发不同模块，写完后自动收口交由 **1–2 个集中只读审测 Agent** 检查跨模块集成、diff 与边界问题。
+- **工具闭环联合编码代理（`deepseek_agent`）：** 内置 `list_files`、`read_file`（返回总行数）、`search_files`（支持 glob/正则）、只读 `git_inspect`（`status`/`diff`/`log`）、`write_file`、严格单匹配 `edit_file`、`multi_edit`、`move_file`、`delete_file`，以及控制中心可开关的白名单自检 `run_check`；带 429/5xx 指数退避重试与全流程 Token 统计（最高 80 步）。
+- **缓存友好长任务压缩 + 断点续跑：** 达到水位线才一次性折叠旧工具输出以保住 DeepSeek 前缀缓存命中率，同时持久化 `session_id` 检查点并自动检测外部文件改动。
 - **原生适配 DeepSeek V4.1 Flash：** 默认使用 `deepseek-flash`（DeepSeek V4.1 Flash），支持开启 **深度思考模式（Thinking Mode）**、自动拉取账户可用模型（如 `deepseek-v4-pro`），并支持自定义模型 ID。
 - **侧边栏控制中心（`panel.html`）：**
   - **顶部全局总开关（Master Switch）：** 一键开启或暂停 DeepSeek 协作，无需反复去插件列表禁用/启用。

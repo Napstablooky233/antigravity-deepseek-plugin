@@ -30,8 +30,7 @@ const { dataDir } = parseArgs(process.argv.slice(2));
 fs.mkdirSync(dataDir, { recursive: true });
 const CONFIG_PATH = path.join(dataDir, 'config.json');
 const SESSIONS_PATH = path.join(dataDir, 'sessions.json');
-// Live thinking traces for the Control Center's floating Thinking Window: DeepSeek's
-// reasoning_content + tool usage per step, newest run first. Independent of config.json.
+const AGENT_SESSIONS_PATH = path.join(dataDir, 'agent-sessions.json');
 const TRACES_PATH = path.join(dataDir, 'traces.json');
 
 function readJson(filePath) {
@@ -152,11 +151,15 @@ function finishTrace(trace, { status, filesChanged, usage, error } = {}) {
   return trace;
 }
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const MIN_MAX_STEPS = 1;
 const MAX_MAX_STEPS = 80;
 const MIN_WORK_WEIGHT = 0;
 const MAX_WORK_WEIGHT = 100;
+const MIN_SWARM_WRITERS = 1;
+const MAX_SWARM_WRITERS = 4;
+const MIN_SWARM_REVIEWERS = 1;
+const MAX_SWARM_REVIEWERS = 2;
 
 const ACTIVATION_MODES = ['mention', 'auto'];
 // A collaboration "mode" is now a multi-select set of fine-grained roles.
@@ -209,7 +212,35 @@ const DEFAULT_PREFERENCES = Object.freeze({
     review: 50, // Code review & QA (DeepSeek % share)
   }),
   customInstructions: '',
+  // Controlled self-verification: when true, DeepSeek agents may invoke allowlisted read/test checks via run_check.
+  allowRunCheck: false,
+  // Cache-friendly watermark compaction for long multi-step agent runs.
+  autoCompact: true,
+  // Many-to-one Swarm settings: multiple parallel module writers + 1-2 centralized reviewers.
+  swarm: Object.freeze({
+    enabled: true,
+    maxWriters: 3,
+    maxReviewers: 1,
+    autoReview: true,
+  }),
 });
+
+function clampIntRange(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function normalizeSwarmPreferences(raw) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const def = DEFAULT_PREFERENCES.swarm;
+  return {
+    enabled: typeof src.enabled === 'boolean' ? src.enabled : def.enabled,
+    maxWriters: clampIntRange(src.maxWriters, MIN_SWARM_WRITERS, MAX_SWARM_WRITERS, def.maxWriters),
+    maxReviewers: clampIntRange(src.maxReviewers, MIN_SWARM_REVIEWERS, MAX_SWARM_REVIEWERS, def.maxReviewers),
+    autoReview: typeof src.autoReview === 'boolean' ? src.autoReview : def.autoReview,
+  };
+}
 
 function clampMaxSteps(value, fallback = DEFAULT_PREFERENCES.defaultMaxSteps) {
   const n = Number(value);
@@ -334,6 +365,9 @@ function normalizePreferences(raw) {
     // Any stage left unset inherits the overall DeepSeek share.
     stageWeights: normalizeStageWeights(src.stageWeights, deepseekWorkWeight),
     customInstructions: typeof src.customInstructions === 'string' ? src.customInstructions : '',
+    allowRunCheck: typeof src.allowRunCheck === 'boolean' ? src.allowRunCheck : DEFAULT_PREFERENCES.allowRunCheck,
+    autoCompact: typeof src.autoCompact === 'boolean' ? src.autoCompact : DEFAULT_PREFERENCES.autoCompact,
+    swarm: normalizeSwarmPreferences(src.swarm),
   };
 }
 
@@ -365,6 +399,9 @@ function mergePreferences(current, patch) {
   } else if (patch.deepseekWorkWeight !== undefined) {
     // stageWeights were never set: re-derive them from the patched overall weight.
     delete merged.stageWeights;
+  }
+  if (patch.swarm && typeof patch.swarm === 'object' && !Array.isArray(patch.swarm)) {
+    merged.swarm = { ...base.swarm, ...patch.swarm };
   }
   return normalizePreferences(merged);
 }
@@ -581,6 +618,24 @@ function proPolicySection(prefs, defaultModel) {
   ].join('\n');
 }
 
+function swarmPolicySection(prefs) {
+  const sw = prefs.swarm || DEFAULT_PREFERENCES.swarm;
+  if (!sw.enabled) {
+    return [
+      '### DeepSeek Swarm: disabled',
+      '',
+      '- Use single-agent `deepseek_agent` calls; do not fan out parallel `deepseek_swarm` runs unless the user asks.',
+    ].join('\n');
+  }
+  return [
+    `### DeepSeek Swarm (Many-to-One): enabled (up to ${sw.maxWriters} parallel writers -> ${sw.maxReviewers} centralized reviewer${sw.maxReviewers > 1 ? 's' : ''})`,
+    '',
+    `- For multi-module features or parallel refactors, prefer \`deepseek_swarm\` over serial \`deepseek_agent\` calls: split independent modules across up to **${sw.maxWriters} parallel writer workers** with strictly **non-overlapping \`allowed_paths\`** so writers never overwrite each other.`,
+    `- Consolidate verification at the end with **${sw.maxReviewers} centralized read-only reviewer/tester agent${sw.maxReviewers > 1 ? 's' : ''}** (\`auto_review: ${sw.autoReview}\`) that inspect cross-module integration and diffs before Antigravity performs final verification.`,
+    '- If `read-only-strict` is active, all swarm workers run in read-only mode.',
+  ].join('\n');
+}
+
 function generateAgentsRulesMarkdown(cfg = {}) {
   const prefs = normalizePreferences(cfg?.preferences);
   const defaultModel = typeof cfg?.defaultModel === 'string' && cfg.defaultModel.trim() ? cfg.defaultModel.trim() : DEFAULT_MODEL;
@@ -620,6 +675,8 @@ function generateAgentsRulesMarkdown(cfg = {}) {
     `- defaultMaxSteps: \`${prefs.defaultMaxSteps}\``,
     `- workloadSplit: Antigravity \`${100 - prefs.deepseekWorkWeight}%\` / DeepSeek \`${prefs.deepseekWorkWeight}%\``,
     `- stageWeights (DeepSeek % share): planning \`${prefs.stageWeights.planning}%\`, coding \`${prefs.stageWeights.coding}%\`, debugging \`${prefs.stageWeights.debugging}%\`, review \`${prefs.stageWeights.review}%\``,
+    `- swarm (many-to-one): enabled \`${prefs.swarm.enabled}\`, maxWriters \`${prefs.swarm.maxWriters}\`, maxReviewers \`${prefs.swarm.maxReviewers}\`, autoReview \`${prefs.swarm.autoReview}\``,
+    `- agentRuntime: allowRunCheck \`${prefs.allowRunCheck}\`, autoCompact \`${prefs.autoCompact}\``,
     '',
     '## 1. When to invoke DeepSeek',
     '',
@@ -631,12 +688,16 @@ function generateAgentsRulesMarkdown(cfg = {}) {
     '',
     workloadSplitSection(prefs),
     '',
+    swarmPolicySection(prefs),
+    '',
     '## 3. Model & effort defaults',
     '',
     proPolicySection(prefs, defaultModel),
     '',
     `- **Thinking mode** defaults to **${thinkingLabel}** — omit \`thinking\` in calls unless the user asks to override it.`,
     `- **Max agent steps** defaults to **${prefs.defaultMaxSteps}** (range ${MIN_MAX_STEPS}–${MAX_MAX_STEPS}) — let \`deepseek_agent\` use this default unless a longer/shorter run is clearly needed.`,
+    `- **Session resume**: \`deepseek_agent\` returns a \`session_id\`. When a run hits \`max_steps\`, stops mid-way, or needs follow-up edits in the same workspace, pass that \`session_id\` back to continue without re-reading the whole repository.`,
+    `- **Self-verification**: \`git_inspect\` (read-only status/diff/log) is always available. Allowlisted \`run_check\` commands are currently **${prefs.allowRunCheck ? 'enabled' : 'disabled'}** in the Control Center.`,
     '',
     '## 4. Ground rules (always apply)',
     '',
@@ -796,39 +857,59 @@ async function smartFetch(url, options = {}, timeoutMs = 120000) {
   return fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
 }
 
-async function deepseekFetch(endpoint, { apiKey, baseUrl, method = 'GET', body, timeoutMs = 120000 } = {}) {
+async function deepseekFetch(endpoint, { apiKey, baseUrl, method = 'GET', body, timeoutMs = 120000, maxRetries = 2 } = {}) {
   const cfg = getConfig();
   const key = apiKey || cfg.apiKey;
   if (!key) {
     throw new Error('DeepSeek API key is not configured yet. Open the DeepSeek panel to save your API key.');
   }
   const url = `${baseUrl || cfg.baseUrl}${endpoint}`;
-  const res = await smartFetch(
-    url,
-    {
-      method,
-      headers: {
-        Authorization: `Bearer ${key}`,
-        ...(body ? { 'Content-Type': 'application/json' } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-    },
-    timeoutMs,
-  );
-  const text = await res.text();
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    json = { raw: text };
-  }
-  if (!res.ok) {
+  const attempts = Math.max(1, Number(maxRetries) + 1);
+  let lastErr = null;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    let res;
+    try {
+      res = await smartFetch(
+        url,
+        {
+          method,
+          headers: {
+            Authorization: `Bearer ${key}`,
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        },
+        timeoutMs,
+      );
+    } catch (netErr) {
+      lastErr = netErr;
+      if (attempt < attempts) {
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 1500 : 4000));
+        continue;
+      }
+      throw netErr;
+    }
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = { raw: text };
+    }
+    if (res.ok) {
+      return json;
+    }
     const rawMsg = json?.error?.message || (typeof json?.raw === 'string' ? json.raw.trim().slice(0, 200) : '');
     if (res.status === 401) {
       throw new Error('DeepSeek rejected the API key (401 Unauthorized). Check your key in the DeepSeek panel.');
     }
     if (res.status === 402) {
       throw new Error('Insufficient DeepSeek account balance (402). Top up at platform.deepseek.com.');
+    }
+    const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+    if (retryable && attempt < attempts) {
+      await new Promise((r) => setTimeout(r, attempt === 1 ? 1500 : 4000));
+      continue;
     }
     if (res.status === 429) {
       throw new Error(`DeepSeek rate limit reached (429)${rawMsg ? `: ${rawMsg}` : ''}. Retry shortly.`);
@@ -838,7 +919,7 @@ async function deepseekFetch(endpoint, { apiKey, baseUrl, method = 'GET', body, 
     }
     throw new Error(rawMsg || `DeepSeek API error (${res.status})`);
   }
-  return json;
+  throw lastErr || new Error('DeepSeek request failed.');
 }
 
 function emptyUsageTotals() {
@@ -969,8 +1050,86 @@ const TOOLS = [
           maximum: 80,
           description: 'Max agent steps (1..80). Defaults to the saved preferences.defaultMaxSteps (default 30).',
         },
+        session_id: {
+          type: 'string',
+          description:
+            'Optional persistent agent session ID. Pass a previously returned session_id to resume from the saved checkpoint (preserving prior reads/context and detecting external file edits).',
+        },
+        reset_session: {
+          type: 'boolean',
+          description: 'When true with session_id, discards any prior saved state for that session_id and starts fresh.',
+        },
+        allowed_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional list of relative file/directory prefixes inside workspace_dir that write tools are restricted to (reads still cover the whole workspace).',
+        },
       },
       required: ['task', 'workspace_dir'],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ['model', 'app'] } },
+  },
+  {
+    name: 'deepseek_swarm',
+    title: 'Run Many-to-One DeepSeek Swarm',
+    description:
+      'Run a lightweight many-to-one DeepSeek Swarm inside workspace_dir: up to 4 parallel writer workers edit strictly non-overlapping allowed_paths, then 1 (or at most 2) centralized read-only reviewer/tester agent inspects cross-module integration, diffs, and (if enabled) runs allowlisted checks.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace_dir: { type: 'string', description: 'Absolute path to the workspace directory.' },
+        goal: { type: 'string', description: 'Optional overall goal shared across all writers and reviewers.' },
+        writers: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 4,
+          description: 'Parallel module writers (1..4, capped by Control Center swarm.maxWriters). Each writer must own disjoint allowed_paths.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'Short worker label (e.g. "api-writer", "ui-writer").' },
+              task: { type: 'string', description: 'Concrete coding/refactoring/debugging task for this writer.' },
+              allowed_paths: {
+                type: 'array',
+                minItems: 1,
+                items: { type: 'string' },
+                description: 'Non-overlapping relative file or directory paths this writer is allowed to modify.',
+              },
+              model: { type: 'string' },
+              thinking: { type: 'boolean' },
+              max_steps: { type: 'integer', minimum: 1, maximum: 80 },
+              session_id: { type: 'string' },
+            },
+            required: ['name', 'task', 'allowed_paths'],
+            additionalProperties: false,
+          },
+        },
+        reviewers: {
+          type: 'array',
+          minItems: 0,
+          maxItems: 2,
+          description:
+            'Optional 1..2 centralized read-only reviewer/tester agents that run after all writers finish. Omit to auto-run 1 centralized reviewer when auto_review is enabled.',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              task: { type: 'string' },
+              model: { type: 'string' },
+              thinking: { type: 'boolean' },
+              max_steps: { type: 'integer', minimum: 1, maximum: 80 },
+            },
+            additionalProperties: false,
+          },
+        },
+        auto_review: {
+          type: 'boolean',
+          description: 'Whether to run centralized reviewer(s) after writers finish (defaults to preferences.swarm.autoReview).',
+        },
+      },
+      required: ['workspace_dir', 'writers'],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ['model', 'app'] } },
@@ -1132,6 +1291,27 @@ const TOOLS = [
               type: 'string',
               default: '',
               description: 'Free-form extra instructions appended to the generated AGENTS.md collaboration rules.',
+            },
+            allowRunCheck: {
+              type: 'boolean',
+              default: false,
+              description: 'Allow DeepSeek agents to run allowlisted read-only verification commands (test/typecheck/lint) via run_check.',
+            },
+            autoCompact: {
+              type: 'boolean',
+              default: true,
+              description: 'Enable cache-friendly watermark context compaction during long multi-step agent runs.',
+            },
+            swarm: {
+              type: 'object',
+              description: 'Many-to-one Swarm settings: multiple parallel module writers + 1-2 centralized reviewers.',
+              properties: {
+                enabled: { type: 'boolean', default: true },
+                maxWriters: { type: 'integer', minimum: 1, maximum: 4, default: 3 },
+                maxReviewers: { type: 'integer', minimum: 1, maximum: 2, default: 1 },
+                autoReview: { type: 'boolean', default: true },
+              },
+              additionalProperties: false,
             },
           },
           additionalProperties: false,
@@ -1315,6 +1495,7 @@ async function handleToolCall(name, args = {}) {
       const sessions = readJson(SESSIONS_PATH) || {};
       delete sessions[cid];
       writeJson(SESSIONS_PATH, sessions);
+      deleteAgentSession(cid);
       return {
         content: [{ type: 'text', text: `Reset DeepSeek session "${cid}".` }],
         structuredContent: { reset: true, conversation_id: cid },
@@ -1419,6 +1600,10 @@ async function handleToolCall(name, args = {}) {
       return await runDeepSeekAgent(args);
     }
 
+    case 'deepseek_swarm': {
+      return await runDeepSeekSwarm(args);
+    }
+
     default:
       throw new Error(`Unknown tool: ${name}`);
   }
@@ -1461,13 +1646,38 @@ function listWorkspaceFiles(rootDir, subpath = '.', maxDepth = 4) {
   return out;
 }
 
-function searchWorkspaceFiles(rootDir, query, subpath = '.') {
+function globToRegExp(globPattern) {
+  const escaped = String(globPattern || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '<<<DOUBLE_STAR>>>')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]')
+    .replace(/<<<DOUBLE_STAR>>>/g, '.*');
+  return new RegExp(`(^|/)${escaped}$`, 'i');
+}
+
+function searchWorkspaceFiles(rootDir, query, subpath = '.', { glob = '', regex = false } = {}) {
   const start = resolveWorkspacePath(rootDir, subpath);
-  const q = String(query || '').toLowerCase();
-  if (!q) return [];
+  const rawQuery = String(query || '');
+  if (!rawQuery) return [];
+  let matcher;
+  if (regex) {
+    try {
+      const re = new RegExp(rawQuery, 'i');
+      matcher = (line) => re.test(line);
+    } catch (err) {
+      throw new Error(`Invalid regex "${rawQuery}": ${err?.message || err}`);
+    }
+  } else {
+    const q = rawQuery.toLowerCase();
+    matcher = (line) => line.toLowerCase().includes(q);
+  }
+  const globRe = glob && String(glob).trim() ? globToRegExp(glob) : null;
   const matches = [];
   function walk(dir) {
-    if (matches.length >= 50) return;
+    if (matches.length >= 60) return;
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -1475,19 +1685,20 @@ function searchWorkspaceFiles(rootDir, query, subpath = '.') {
       return;
     }
     for (const e of entries) {
-      if (matches.length >= 50) break;
+      if (matches.length >= 60) break;
       if (e.isDirectory()) {
         if (!SKIP_DIRS.has(e.name)) walk(path.join(dir, e.name));
         continue;
       }
       const full = path.join(dir, e.name);
+      const rel = path.relative(rootDir, full).replace(/\\/g, '/');
+      if (globRe && !globRe.test(rel)) continue;
       try {
         const st = fs.statSync(full);
         if (st.size > 512 * 1024) continue;
         const lines = fs.readFileSync(full, 'utf8').split(/\r?\n/);
-        const rel = path.relative(rootDir, full).replace(/\\/g, '/');
-        for (let i = 0; i < lines.length && matches.length < 50; i++) {
-          if (lines[i].toLowerCase().includes(q)) {
+        for (let i = 0; i < lines.length && matches.length < 60; i++) {
+          if (matcher(lines[i])) {
             matches.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
           }
         }
@@ -1498,6 +1709,360 @@ function searchWorkspaceFiles(rootDir, query, subpath = '.') {
   }
   walk(start);
   return matches;
+}
+
+function truncateHeadTail(text, maxChars = 12000) {
+  const s = String(text ?? '');
+  if (s.length <= maxChars) return s;
+  const headLen = Math.floor(maxChars * 0.35);
+  const tailLen = maxChars - headLen - 80;
+  return `${s.slice(0, headLen)}\n... [truncated ${s.length - headLen - tailLen} chars] ...\n${s.slice(-tailLen)}`;
+}
+
+function gitInspectWorkspace(rootDir, { action = 'status', subpath = '', staged = false, limit = 10 } = {}) {
+  const act = String(action || 'status').trim().toLowerCase();
+  const gitArgs = [];
+  if (act === 'status') {
+    gitArgs.push('status', '--short', '--branch');
+  } else if (act === 'diff') {
+    gitArgs.push('diff');
+    if (staged) gitArgs.push('--cached');
+  } else if (act === 'log') {
+    const n = clampIntRange(limit, 1, 30, 10);
+    gitArgs.push('log', `-n${n}`, '--oneline', '--decorate');
+  } else {
+    throw new Error(`Unsupported git_inspect action "${act}". Use "status", "diff", or "log".`);
+  }
+  if (subpath && String(subpath).trim() && String(subpath).trim() !== '.') {
+    const resolved = resolveWorkspacePath(rootDir, String(subpath).trim());
+    const rel = path.relative(rootDir, resolved).replace(/\\/g, '/');
+    if (rel) gitArgs.push('--', rel);
+  }
+  try {
+    const out = execFileSync('git', gitArgs, {
+      cwd: rootDir,
+      encoding: 'utf8',
+      timeout: 15000,
+      maxBuffer: 512 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const trimmed = out.trim();
+    return trimmed ? truncateHeadTail(trimmed, 16000) : `(git ${act}: clean / no output)`;
+  } catch (err) {
+    const stderr = String(err?.stderr || err?.message || err).trim();
+    throw new Error(`git ${act} failed: ${stderr.slice(0, 400)}`);
+  }
+}
+
+const SAFE_CHECK_SCRIPTS = new Set(['test', 'lint', 'typecheck', 'check', 'build', 'verify', 'check:types', 'lint:check']);
+
+function tokenizeCommand(rawCmd) {
+  if (Array.isArray(rawCmd)) {
+    return rawCmd.map((t) => String(t ?? '').trim()).filter(Boolean);
+  }
+  const s = String(rawCmd ?? '').trim();
+  if (!s) return [];
+  if (/[;&|`$><\r\n]/.test(s)) {
+    throw new Error('Shell metacharacters (;, &, |, `, $, >, <, newlines) are forbidden in run_check.');
+  }
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) throw new Error('Unclosed quote in run_check command.');
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function validateAllowlistedCheckCommand(tokens) {
+  if (!tokens.length) throw new Error('run_check command must not be empty.');
+  const bin = path.basename(tokens[0]).toLowerCase().replace(/\.(exe|cmd|bat)$/i, '');
+  const a1 = (tokens[1] || '').toLowerCase();
+  const a2 = (tokens[2] || '').toLowerCase();
+
+  if (bin === 'node' && (a1 === '--check' || a1 === '--test')) return true;
+  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && a1 === 'test') return true;
+  if ((bin === 'npm' || bin === 'pnpm' || bin === 'yarn') && a1 === 'run' && SAFE_CHECK_SCRIPTS.has(a2)) return true;
+  if (bin === 'npx' && (a1 === 'tsc' || a1 === 'eslint' || a1 === 'vitest' || a1 === 'jest')) return true;
+  if (bin === 'tsc' || bin === 'eslint' || bin === 'vitest' || bin === 'jest' || bin === 'pytest') return true;
+  if ((bin === 'python' || bin === 'python3' || bin === 'py') && a1 === '-m' && ['pytest', 'unittest', 'py_compile', 'mypy', 'ruff'].includes(a2)) {
+    return true;
+  }
+  if (bin === 'cargo' && ['check', 'test', 'clippy'].includes(a1)) return true;
+  if (bin === 'go' && ['test', 'vet'].includes(a1)) return true;
+
+  throw new Error(
+    `Command "${tokens.join(' ')}" is not in the run_check allowlist. Allowed checks: node --check/--test, npm/pnpm/yarn test or run <test|lint|typecheck|check|build|verify>, tsc, eslint, vitest, jest, pytest, python -m pytest/unittest/py_compile, cargo check/test/clippy, go test/vet.`,
+  );
+}
+
+function runAllowlistedCheck(rootDir, rawCommand) {
+  const tokens = tokenizeCommand(rawCommand);
+  validateAllowlistedCheckCommand(tokens);
+  const [cmd, ...args] = tokens;
+  const bin = process.platform === 'win32' && ['npm', 'npx', 'pnpm', 'yarn', 'tsc', 'eslint', 'vitest', 'jest'].includes(cmd.toLowerCase())
+    ? `${cmd}.cmd`
+    : cmd;
+  try {
+    const out = execFileSync(bin, args, {
+      cwd: rootDir,
+      encoding: 'utf8',
+      timeout: 30000,
+      maxBuffer: 1024 * 1024,
+      env: { ...process.env, CI: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return `[exit 0] ${tokens.join(' ')}\n${truncateHeadTail(out.trim() || '(no output)', 10000)}`;
+  } catch (err) {
+    const code = err?.status ?? 'ERR';
+    const combined = [String(err?.stdout || '').trim(), String(err?.stderr || '').trim()].filter(Boolean).join('\n--- stderr ---\n');
+    return `[exit ${code}] ${tokens.join(' ')}\n${truncateHeadTail(combined || String(err?.message || err), 10000)}`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Path-scope locks for DeepSeek Swarm (disjoint parallel writers)
+// ---------------------------------------------------------------------------
+function normalizeRelPrefix(rootDir, rawPath) {
+  const full = resolveWorkspacePath(rootDir, String(rawPath || '').trim());
+  const rel = path.relative(rootDir, full).replace(/\\/g, '/').replace(/\/+$/, '');
+  return rel === '.' ? '' : rel;
+}
+
+function normalizeAllowedPaths(rootDir, allowedPaths) {
+  if (!Array.isArray(allowedPaths) || allowedPaths.length === 0) return null;
+  const normalized = [];
+  for (const raw of allowedPaths) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const prefix = normalizeRelPrefix(rootDir, raw);
+    if (!normalized.includes(prefix)) normalized.push(prefix);
+  }
+  return normalized.length ? normalized : null;
+}
+
+function isRelPathUnderPrefix(relPath, prefix) {
+  if (prefix === '') return true;
+  return relPath === prefix || relPath.startsWith(`${prefix}/`);
+}
+
+function assertWritePathAllowed(rootDir, fullPath, allowedPrefixes) {
+  if (!allowedPrefixes || allowedPrefixes.length === 0) return;
+  const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!allowedPrefixes.some((prefix) => isRelPathUnderPrefix(rel, prefix))) {
+    throw new Error(
+      `Write denied: "${rel}" is outside this worker's allowed_paths [${allowedPrefixes.map((p) => p || '.').join(', ')}].`,
+    );
+  }
+}
+
+function pathsOverlap(a, b) {
+  return isRelPathUnderPrefix(a, b) || isRelPathUnderPrefix(b, a);
+}
+
+function validateDisjointWriterScopes(rootDir, writers) {
+  const scopes = writers.map((w, idx) => {
+    const name = String(w?.name || `writer-${idx + 1}`).trim() || `writer-${idx + 1}`;
+    const prefixes = normalizeAllowedPaths(rootDir, w?.allowed_paths);
+    if (!prefixes || prefixes.length === 0) {
+      throw new Error(`Swarm writer "${name}" must specify at least one non-empty allowed_paths entry.`);
+    }
+    return { name, prefixes };
+  });
+  for (let i = 0; i < scopes.length; i++) {
+    for (let j = i + 1; j < scopes.length; j++) {
+      for (const pa of scopes[i].prefixes) {
+        for (const pb of scopes[j].prefixes) {
+          if (pathsOverlap(pa, pb)) {
+            throw new Error(
+              `Overlapping allowed_paths between "${scopes[i].name}" ("${pa || '.'}") and "${scopes[j].name}" ("${pb || '.'}"). Assign disjoint file/directory scopes so parallel writers cannot overwrite each other.`,
+            );
+          }
+        }
+      }
+    }
+  }
+  return scopes;
+}
+
+// ---------------------------------------------------------------------------
+// Persistent agent sessions (checkpoint resume) & cache-friendly compaction
+// ---------------------------------------------------------------------------
+const MAX_AGENT_SESSIONS = 15;
+const COMPACT_WATERMARK_CHARS = 160000;
+const COMPACT_KEEP_RECENT_MESSAGES = 6;
+
+function readAgentSessions() {
+  const raw = readJson(AGENT_SESSIONS_PATH);
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+function saveAgentSession(sessionId, record) {
+  if (!sessionId) return;
+  const sessions = readAgentSessions();
+  sessions[sessionId] = { ...record, updatedAt: new Date().toISOString() };
+  const keys = Object.keys(sessions).sort((a, b) =>
+    String(sessions[b]?.updatedAt || '').localeCompare(String(sessions[a]?.updatedAt || '')),
+  );
+  const pruned = {};
+  for (const k of keys.slice(0, MAX_AGENT_SESSIONS)) {
+    pruned[k] = sessions[k];
+  }
+  try {
+    writeJson(AGENT_SESSIONS_PATH, pruned);
+  } catch {
+    // Session persistence is best-effort.
+  }
+}
+
+function deleteAgentSession(sessionId) {
+  if (!sessionId) return;
+  const sessions = readAgentSessions();
+  if (sessionId in sessions) {
+    delete sessions[sessionId];
+    try {
+      writeJson(AGENT_SESSIONS_PATH, sessions);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function newAgentSessionId() {
+  return `ags_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function estimateMessagesChars(messages) {
+  let total = 0;
+  for (const m of messages) {
+    if (typeof m?.content === 'string') total += m.content.length;
+    if (typeof m?.reasoning_content === 'string') total += m.reasoning_content.length;
+    if (Array.isArray(m?.tool_calls)) total += JSON.stringify(m.tool_calls).length;
+  }
+  return total;
+}
+
+// Cache-friendly watermark compaction: strictly append-only until total chars exceed
+// COMPACT_WATERMARK_CHARS, then compacts older tool outputs in one shot so subsequent
+// steps enjoy a warm DeepSeek Prefix KV Cache again.
+function compactAgentMessages(messages) {
+  const beforeChars = estimateMessagesChars(messages);
+  if (beforeChars < COMPACT_WATERMARK_CHARS) return { compacted: false, beforeChars, afterChars: beforeChars };
+
+  const cutoff = Math.max(2, messages.length - COMPACT_KEEP_RECENT_MESSAGES);
+  const callMeta = new Map();
+  const latestReadByKey = new Map();
+  const editedPaths = new Set();
+
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'assistant' && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        let parsed = {};
+        try {
+          parsed = tc?.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          parsed = {};
+        }
+        const fn = tc?.function?.name || '';
+        callMeta.set(tc.id, { fn, args: parsed, msgIndex: i });
+        if (fn === 'read_file' && parsed.path) {
+          const readKey = `${parsed.path}:${parsed.start_line || 1}-${parsed.end_line || 'end'}`;
+          latestReadByKey.set(readKey, tc.id);
+        }
+        if ((fn === 'write_file' || fn === 'edit_file' || fn === 'multi_edit' || fn === 'delete_file') && parsed.path) {
+          editedPaths.add(String(parsed.path));
+        }
+      }
+    }
+  }
+
+  let modifiedCount = 0;
+  for (let i = 2; i < cutoff; i++) {
+    const m = messages[i];
+    if (m.role === 'assistant' && typeof m.reasoning_content === 'string' && m.reasoning_content.length > 0) {
+      delete m.reasoning_content;
+      modifiedCount++;
+    }
+    if (m.role !== 'tool' || typeof m.content !== 'string' || m.content.length < 500) continue;
+    const meta = callMeta.get(m.tool_call_id);
+    if (!meta) continue;
+    if (meta.fn === 'read_file' && meta.args.path) {
+      const readKey = `${meta.args.path}:${meta.args.start_line || 1}-${meta.args.end_line || 'end'}`;
+      const isStaleDuplicate = latestReadByKey.get(readKey) !== m.tool_call_id;
+      const wasLaterEdited = editedPaths.has(String(meta.args.path));
+      if (isStaleDuplicate || wasLaterEdited || m.content.length > 2000) {
+        m.content = `[Compacted earlier read_file of ${meta.args.path} (${m.content.length} chars); re-read if exact lines are needed]`;
+        modifiedCount++;
+      }
+    } else if (['list_files', 'search_files', 'git_inspect', 'run_check'].includes(meta.fn) && m.content.length > 900) {
+      m.content = `[Compacted earlier ${meta.fn} output]\n${truncateHeadTail(m.content, 700)}`;
+      modifiedCount++;
+    }
+  }
+
+  const afterChars = estimateMessagesChars(messages);
+  return { compacted: modifiedCount > 0, beforeChars, afterChars, modifiedCount };
+}
+
+function recordFileMtime(fileMtimes, rootDir, fullPath) {
+  try {
+    const st = fs.statSync(fullPath);
+    const rel = path.relative(rootDir, fullPath).replace(/\\/g, '/');
+    fileMtimes[rel] = st.mtimeMs;
+  } catch {
+    // file may have been deleted
+  }
+}
+
+function detectExternalFileDrift(fileMtimes, rootDir) {
+  const drifted = [];
+  for (const [rel, savedMtime] of Object.entries(fileMtimes || {})) {
+    try {
+      const full = resolveWorkspacePath(rootDir, rel);
+      const st = fs.statSync(full);
+      if (Math.abs(st.mtimeMs - savedMtime) > 10) {
+        drifted.push(rel);
+      }
+    } catch {
+      drifted.push(`${rel} (removed)`);
+    }
+  }
+  return drifted;
+}
+
+function applySingleEdit(content, target, replacement, replaceAll = false, fileLabel = '') {
+  if (!target) {
+    throw new Error(`Target snippet must be non-empty${fileLabel ? ` for ${fileLabel}` : ''}.`);
+  }
+  const parts = content.split(target);
+  const count = parts.length - 1;
+  if (count === 0) {
+    throw new Error(`Target snippet not found in ${fileLabel || 'file'}.`);
+  }
+  if (count > 1 && !replaceAll) {
+    throw new Error(
+      `Target snippet matched ${count} locations in ${fileLabel || 'file'}. Include more surrounding context to make it unique, or set replace_all: true.`,
+    );
+  }
+  if (replaceAll) {
+    return { updated: parts.join(replacement), count };
+  }
+  return { updated: parts[0] + replacement + parts.slice(1).join(target), count: 1 };
 }
 
 async function runDeepSeekAgent(args) {
@@ -1524,10 +2089,22 @@ async function runDeepSeekAgent(args) {
     args.max_steps === undefined || args.max_steps === null ? prefs.defaultMaxSteps : args.max_steps,
     prefs.defaultMaxSteps,
   );
+  const allowedPrefixes = normalizeAllowedPaths(rootDir, args.allowed_paths);
+  const workerLabel = typeof args.worker_name === 'string' && args.worker_name.trim() ? args.worker_name.trim() : '';
 
-  // Start a live 'running' trace right away so the Thinking Window shows the run exists
-  // before the first DeepSeek response comes back.
-  const agentTrace = createTrace({ source: 'agent', model, task: taskText });
+  const requestedSessionId = typeof args.session_id === 'string' && args.session_id.trim() ? args.session_id.trim() : '';
+  const sessionId = requestedSessionId || newAgentSessionId();
+  const savedSessions = readAgentSessions();
+  const priorSession =
+    requestedSessionId && !args.reset_session && savedSessions[requestedSessionId]?.workspaceDir === rootDir
+      ? savedSessions[requestedSessionId]
+      : null;
+
+  const agentTrace = createTrace({
+    source: 'agent',
+    model,
+    task: workerLabel ? `[${workerLabel}] ${taskText}` : taskText,
+  });
 
   const readTools = [
     {
@@ -1548,7 +2125,7 @@ async function runDeepSeekAgent(args) {
       type: 'function',
       function: {
         name: 'read_file',
-        description: 'Read a text file from the workspace with line numbers. The result reports the file\'s total line count.',
+        description: "Read a text file from the workspace with line numbers. The result reports the file's total line count.",
         parameters: {
           type: 'object',
           properties: {
@@ -1564,18 +2141,55 @@ async function runDeepSeekAgent(args) {
       type: 'function',
       function: {
         name: 'search_files',
-        description: 'Case-insensitive substring search across text files in the workspace.',
+        description: 'Search text files in the workspace (case-insensitive substring or regex, with optional glob filter).',
         parameters: {
           type: 'object',
           properties: {
             query: { type: 'string' },
             subpath: { type: 'string' },
+            glob: { type: 'string', description: 'Optional file glob filter (e.g. "*.ts", "src/**/*.js").' },
+            regex: { type: 'boolean', description: 'Treat query as a case-insensitive regular expression (default false).' },
           },
           required: ['query'],
         },
       },
     },
+    {
+      type: 'function',
+      function: {
+        name: 'git_inspect',
+        description: 'Read-only Git inspection inside the workspace (status, diff, or recent log).',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: { type: 'string', enum: ['status', 'diff', 'log'], description: 'Git inspection action.' },
+            subpath: { type: 'string', description: 'Optional relative path filter.' },
+            staged: { type: 'boolean', description: 'For action="diff": inspect staged changes (--cached).' },
+            limit: { type: 'integer', description: 'For action="log": number of commits (1..30, default 10).' },
+          },
+          required: ['action'],
+        },
+      },
+    },
   ];
+
+  if (prefs.allowRunCheck) {
+    readTools.push({
+      type: 'function',
+      function: {
+        name: 'run_check',
+        description:
+          'Run an allowlisted verification command (node --check/--test, npm/pnpm/yarn test or run test/lint/typecheck/check/build/verify, tsc, eslint, vitest, jest, pytest, cargo check/test, go test/vet). No shell operators.',
+        parameters: {
+          type: 'object',
+          properties: {
+            command: { type: 'string', description: 'Allowlisted check command (e.g. "npm test", "node --check server.mjs").' },
+          },
+          required: ['command'],
+        },
+      },
+    });
+  }
 
   const writeTools = [
     {
@@ -1614,27 +2228,101 @@ async function runDeepSeekAgent(args) {
         },
       },
     },
+    {
+      type: 'function',
+      function: {
+        name: 'multi_edit',
+        description: 'Apply multiple sequential exact string edits to a single existing workspace file atomically.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string' },
+            edits: {
+              type: 'array',
+              minItems: 1,
+              items: {
+                type: 'object',
+                properties: {
+                  target: { type: 'string' },
+                  replacement: { type: 'string' },
+                  replace_all: { type: 'boolean' },
+                },
+                required: ['target', 'replacement'],
+              },
+            },
+          },
+          required: ['path', 'edits'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'move_file',
+        description: 'Move or rename a file inside the workspace.',
+        parameters: {
+          type: 'object',
+          properties: {
+            from: { type: 'string', description: 'Existing relative file path.' },
+            to: { type: 'string', description: 'Destination relative file path.' },
+          },
+          required: ['from', 'to'],
+        },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'delete_file',
+        description: 'Delete a single file (not a directory) inside the workspace.',
+        parameters: {
+          type: 'object',
+          properties: {
+            path: { type: 'string', description: 'Relative file path to delete.' },
+          },
+          required: ['path'],
+        },
+      },
+    },
   ];
 
   const agentTools = mode === 'code' ? [...readTools, ...writeTools] : readTools;
-  const filesChanged = new Set();
+  const filesChanged = new Set(Array.isArray(priorSession?.filesChanged) ? priorSession.filesChanged : []);
+  const fileMtimes = priorSession?.fileMtimes && typeof priorSession.fileMtimes === 'object' ? { ...priorSession.fileMtimes } : {};
   const toolLog = [];
-  const messages = [
-    {
-      role: 'system',
-      content:
-        `You are DeepSeek, working as a co-coding engineering agent inside Antigravity.\n` +
-        `Workspace root: ${rootDir}\n` +
-        `Mode: ${mode} (${mode === 'code' ? 'you may inspect, create, and edit files' : 'read-only: you may only list, search and read files'}).\n` +
-        (strictLocked
-          ? `Safety lock: "${READ_ONLY_STRICT_ROLE}" is active — file writes are forbidden and write tools are unavailable; never attempt to modify the workspace.\n`
-          : '') +
-        `Collaboration roles: ${roles.join(', ')} (legacy mirror: ${prefs.collaborationMode}).\n` +
-        (prefs.customInstructions.trim() ? `User custom instructions: ${prefs.customInstructions.trim()}\n` : '') +
-        `Use your tools to inspect the workspace before making edits. When finished, summarize concisely what you did and any caveats for Antigravity to verify.`,
-    },
-    { role: 'user', content: taskText },
-  ];
+
+  const systemPrompt =
+    `You are DeepSeek${workerLabel ? ` (${workerLabel})` : ''}, working as a co-coding engineering agent inside Antigravity.\n` +
+    `Workspace root: ${rootDir}\n` +
+    `Mode: ${mode} (${mode === 'code' ? 'you may inspect, create, edit, move, and delete files' : 'read-only: you may only list, search, read, and inspect git'}).\n` +
+    (allowedPrefixes
+      ? `Write scope lock: you may ONLY write/edit/move/delete inside [${allowedPrefixes.map((p) => p || '.').join(', ')}]. Reads cover the whole workspace.\n`
+      : '') +
+    (strictLocked
+      ? `Safety lock: "${READ_ONLY_STRICT_ROLE}" is active — file writes are forbidden and write tools are unavailable; never attempt to modify the workspace.\n`
+      : '') +
+    `Collaboration roles: ${roles.join(', ')} (legacy mirror: ${prefs.collaborationMode}).\n` +
+    (prefs.allowRunCheck ? 'Self-verification: run_check is enabled for allowlisted test/typecheck/lint commands.\n' : '') +
+    (prefs.customInstructions.trim() ? `User custom instructions: ${prefs.customInstructions.trim()}\n` : '') +
+    `Use your tools to inspect the workspace before making edits. When finished, summarize concisely what you did and any caveats for Antigravity to verify.`;
+
+  let messages;
+  let resumed = false;
+  if (priorSession && Array.isArray(priorSession.messages) && priorSession.messages.length >= 2) {
+    resumed = true;
+    messages = [...priorSession.messages];
+    messages[0] = { role: 'system', content: systemPrompt };
+    const drifted = detectExternalFileDrift(fileMtimes, rootDir);
+    const driftNote = drifted.length
+      ? `\n\n[External changes detected since last checkpoint: ${drifted.join(', ')}. Re-read these files before editing them.]`
+      : '';
+    messages.push({ role: 'user', content: `${taskText}${driftNote}` });
+  } else {
+    messages = [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: taskText },
+    ];
+  }
 
   let finalReply = '';
   let lastAssistantText = '';
@@ -1642,9 +2330,14 @@ async function runDeepSeekAgent(args) {
   let agentError = null;
   const usageTotals = emptyUsageTotals();
   let stepsUsed = 0;
+  let compactions = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
     stepsUsed = step;
+    if (prefs.autoCompact) {
+      const comp = compactAgentMessages(messages);
+      if (comp.compacted) compactions++;
+    }
     const isReasonerModel = model.includes('reasoner');
     const payload = {
       model,
@@ -1665,9 +2358,9 @@ async function runDeepSeekAgent(args) {
       });
     } catch (err) {
       const message = String(err?.message || err);
-      // A failure on the very first step (bad key, no balance, bad model) should surface as a hard error.
-      // A mid-run failure must NOT discard the edits and tool log already produced — report partial progress instead.
-      if (stepsUsed > 1 || filesChanged.size > 0 || toolLog.length > 0) {
+      // A failure on the very first step of a fresh run (bad key, no balance, bad model) should surface as a hard error.
+      // A mid-run failure (or resumed run) must NOT discard edits/session — persist checkpoint & report partial progress.
+      if (resumed || stepsUsed > 1 || filesChanged.size > 0 || toolLog.length > 0) {
         agentError = message;
         break;
       }
@@ -1680,7 +2373,6 @@ async function runDeepSeekAgent(args) {
     const msg = data?.choices?.[0]?.message || {};
     const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
 
-    // Flush this step's reasoning_content immediately so the Thinking Window renders it live.
     appendTraceStep(agentTrace, {
       step,
       reasoning: msg.reasoning_content || '',
@@ -1690,11 +2382,11 @@ async function runDeepSeekAgent(args) {
 
     if (toolCalls.length === 0) {
       finalReply = msg.content || '';
+      messages.push({ role: 'assistant', content: finalReply });
       break;
     }
     if (msg.content) lastAssistantText = msg.content;
 
-    // Preserve assistant tool_calls (and same-turn reasoning_content if provided)
     const assistantEntry = {
       role: 'assistant',
       content: msg.content || '',
@@ -1721,34 +2413,106 @@ async function runDeepSeekAgent(args) {
         } else if (fnName === 'read_file') {
           const p = resolveWorkspacePath(rootDir, fnArgs.path);
           const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/);
+          recordFileMtime(fileMtimes, rootDir, p);
           const start = Math.max(1, Number(fnArgs.start_line) || 1);
           const end = Math.min(lines.length, Number(fnArgs.end_line) || start + 249);
-          toolOut = lines
+          const rel = path.relative(rootDir, p).replace(/\\/g, '/');
+          const header = `[File: ${rel} | Lines ${start}-${end} of ${lines.length}${end < lines.length ? ' (more lines remain)' : ''}]`;
+          const body = lines
             .slice(start - 1, end)
             .map((l, i) => `${start + i}: ${l}`)
             .join('\n');
+          toolOut = `${header}\n${body}`;
         } else if (fnName === 'search_files') {
-          const hits = searchWorkspaceFiles(rootDir, fnArgs.query, fnArgs.subpath || '.');
+          const hits = searchWorkspaceFiles(rootDir, fnArgs.query, fnArgs.subpath || '.', {
+            glob: fnArgs.glob || '',
+            regex: fnArgs.regex === true,
+          });
           toolOut = hits.length ? hits.join('\n') : 'No matches found.';
+        } else if (fnName === 'git_inspect') {
+          toolOut = gitInspectWorkspace(rootDir, {
+            action: fnArgs.action,
+            subpath: fnArgs.subpath,
+            staged: fnArgs.staged === true,
+            limit: fnArgs.limit,
+          });
+        } else if (fnName === 'run_check' && prefs.allowRunCheck) {
+          toolOut = runAllowlistedCheck(rootDir, fnArgs.command);
         } else if (fnName === 'write_file' && mode === 'code') {
           const p = resolveWorkspacePath(rootDir, fnArgs.path);
+          assertWritePathAllowed(rootDir, p, allowedPrefixes);
           fs.mkdirSync(path.dirname(p), { recursive: true });
-          fs.writeFileSync(p, String(fnArgs.content ?? ''), 'utf8');
+          const textContent = String(fnArgs.content ?? '');
+          fs.writeFileSync(p, textContent, 'utf8');
+          recordFileMtime(fileMtimes, rootDir, p);
           const rel = path.relative(rootDir, p).replace(/\\/g, '/');
           filesChanged.add(rel);
-          toolOut = `Wrote ${rel} (${Buffer.byteLength(String(fnArgs.content ?? ''))} bytes).`;
+          toolOut = `Wrote ${rel} (${Buffer.byteLength(textContent)} bytes).`;
         } else if (fnName === 'edit_file' && mode === 'code') {
           const p = resolveWorkspacePath(rootDir, fnArgs.path);
+          assertWritePathAllowed(rootDir, p, allowedPrefixes);
           const cur = fs.readFileSync(p, 'utf8');
-          const target = String(fnArgs.target ?? '');
-          if (!target || !cur.includes(target)) {
-            throw new Error(`Target snippet not found in ${fnArgs.path}`);
-          }
-          const updated = cur.replace(target, String(fnArgs.replacement ?? ''));
+          const { updated, count } = applySingleEdit(
+            cur,
+            String(fnArgs.target ?? ''),
+            String(fnArgs.replacement ?? ''),
+            fnArgs.replace_all === true,
+            fnArgs.path,
+          );
           fs.writeFileSync(p, updated, 'utf8');
+          recordFileMtime(fileMtimes, rootDir, p);
           const rel = path.relative(rootDir, p).replace(/\\/g, '/');
           filesChanged.add(rel);
-          toolOut = `Edited ${rel}.`;
+          toolOut = `Edited ${rel} (${count} replacement${count > 1 ? 's' : ''}).`;
+        } else if (fnName === 'multi_edit' && mode === 'code') {
+          const p = resolveWorkspacePath(rootDir, fnArgs.path);
+          assertWritePathAllowed(rootDir, p, allowedPrefixes);
+          const editsList = Array.isArray(fnArgs.edits) ? fnArgs.edits : [];
+          if (!editsList.length) throw new Error('multi_edit requires a non-empty edits array.');
+          let working = fs.readFileSync(p, 'utf8');
+          let totalCount = 0;
+          for (let ei = 0; ei < editsList.length; ei++) {
+            const ed = editsList[ei] || {};
+            const res = applySingleEdit(
+              working,
+              String(ed.target ?? ''),
+              String(ed.replacement ?? ''),
+              ed.replace_all === true,
+              `${fnArgs.path} (edit #${ei + 1})`,
+            );
+            working = res.updated;
+            totalCount += res.count;
+          }
+          fs.writeFileSync(p, working, 'utf8');
+          recordFileMtime(fileMtimes, rootDir, p);
+          const rel = path.relative(rootDir, p).replace(/\\/g, '/');
+          filesChanged.add(rel);
+          toolOut = `Applied ${editsList.length} edit(s) (${totalCount} replacement(s)) to ${rel}.`;
+        } else if (fnName === 'move_file' && mode === 'code') {
+          const src = resolveWorkspacePath(rootDir, fnArgs.from);
+          const dst = resolveWorkspacePath(rootDir, fnArgs.to);
+          assertWritePathAllowed(rootDir, src, allowedPrefixes);
+          assertWritePathAllowed(rootDir, dst, allowedPrefixes);
+          if (!fs.existsSync(src)) throw new Error(`Source file does not exist: ${fnArgs.from}`);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.renameSync(src, dst);
+          const relSrc = path.relative(rootDir, src).replace(/\\/g, '/');
+          const relDst = path.relative(rootDir, dst).replace(/\\/g, '/');
+          delete fileMtimes[relSrc];
+          recordFileMtime(fileMtimes, rootDir, dst);
+          filesChanged.add(relSrc);
+          filesChanged.add(relDst);
+          toolOut = `Moved ${relSrc} -> ${relDst}.`;
+        } else if (fnName === 'delete_file' && mode === 'code') {
+          const p = resolveWorkspacePath(rootDir, fnArgs.path);
+          assertWritePathAllowed(rootDir, p, allowedPrefixes);
+          if (!fs.existsSync(p)) throw new Error(`File does not exist: ${fnArgs.path}`);
+          if (fs.statSync(p).isDirectory()) throw new Error(`Refusing to delete directory "${fnArgs.path}".`);
+          fs.unlinkSync(p);
+          const rel = path.relative(rootDir, p).replace(/\\/g, '/');
+          delete fileMtimes[rel];
+          filesChanged.add(rel);
+          toolOut = `Deleted ${rel}.`;
         } else {
           throw new Error(`Tool "${fnName}" is not available in mode="${mode}".`);
         }
@@ -1766,30 +2530,251 @@ async function runDeepSeekAgent(args) {
   }
 
   const changedList = Array.from(filesChanged);
+  const effectiveUsage = usageTotals.requests > 0 ? { ...usageTotals } : lastUsage;
+
+  // Strip reasoning_content from older messages before saving session checkpoint to keep disk compact.
+  const persistedMessages = messages.map((m) => {
+    if (m.role === 'assistant' && 'reasoning_content' in m) {
+      const { reasoning_content: _rc, ...rest } = m;
+      return rest;
+    }
+    return m;
+  });
+  saveAgentSession(sessionId, {
+    workspaceDir: rootDir,
+    mode,
+    model,
+    filesChanged: changedList,
+    fileMtimes,
+    messages: persistedMessages,
+    stepsUsed: (priorSession?.stepsUsed || 0) + stepsUsed,
+  });
+
   finishTrace(agentTrace, {
     status: agentError ? 'error' : 'done',
     filesChanged: changedList,
-    // Run-level token totals when at least one request completed, else the last raw usage.
-    usage: usageTotals.requests > 0 ? { ...usageTotals } : lastUsage,
+    usage: effectiveUsage,
     error: agentError,
   });
+
+  const effectiveReply =
+    finalReply ||
+    (agentError ? `(Stopped mid-run due to error: ${agentError}. Resume with session_id="${sessionId}".)` : lastAssistantText || `(Agent reached max_steps=${maxSteps} without a final text message. Resume with session_id="${sessionId}".)`);
+
   const summary =
-    `[DeepSeek Agent (${model}, ${stepsUsed} step(s), mode=${mode}${modeLockedByStrict ? ' — forced by read-only-strict lock' : ''})]\n` +
+    `[DeepSeek Agent${workerLabel ? `:${workerLabel}` : ''} (${model}, ${stepsUsed} step(s), mode=${mode}${resumed ? ', resumed' : ''}${compactions ? `, compacted×${compactions}` : ''}${modeLockedByStrict ? ' — forced by read-only-strict lock' : ''}) | session_id=${sessionId}]\n` +
     (changedList.length ? `Files modified: ${changedList.join(', ')}\n\n` : '') +
-    (finalReply || '(Agent reached max_steps without a final text message.)');
+    effectiveReply;
 
   return {
     content: [{ type: 'text', text: summary }],
     structuredContent: {
-      reply: finalReply,
+      reply: effectiveReply,
       model,
       mode,
       modeLockedByStrict,
       collaborationRoles: roles,
       steps: stepsUsed,
+      resumed,
+      compactions,
+      session_id: sessionId,
       filesChanged: changedList,
       toolLog,
-      usage: lastUsage,
+      usage: effectiveUsage,
+      error: agentError,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Many-to-One DeepSeek Swarm: parallel module writers + 1-2 centralized reviewers
+// ---------------------------------------------------------------------------
+async function runDeepSeekSwarm(args) {
+  const cfg = getConfig();
+  const prefs = cfg.preferences;
+  const swPrefs = prefs.swarm || DEFAULT_PREFERENCES.swarm;
+  if (!swPrefs.enabled) {
+    throw new Error('DeepSeek Swarm is disabled in the Control Center. Enable it in open_deepseek or use deepseek_agent.');
+  }
+  const rootDir = path.resolve(String(args.workspace_dir || ''));
+  if (!rootDir || !fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+    throw new Error(`workspace_dir does not exist or is not a directory: ${args.workspace_dir}`);
+  }
+  const rawWriters = Array.isArray(args.writers) ? args.writers : [];
+  if (rawWriters.length === 0) {
+    throw new Error('deepseek_swarm requires at least 1 writer in writers[].');
+  }
+  if (rawWriters.length > swPrefs.maxWriters) {
+    throw new Error(
+      `Requested ${rawWriters.length} parallel writers, but Control Center swarm.maxWriters is ${swPrefs.maxWriters}. Reduce writers or raise maxWriters in open_deepseek.`,
+    );
+  }
+
+  // Enforce strictly disjoint allowed_paths across all writers before launching any worker.
+  validateDisjointWriterScopes(rootDir, rawWriters);
+
+  const goal = typeof args.goal === 'string' && args.goal.trim() ? args.goal.trim() : '';
+  const strictLocked = isReadOnlyStrict(prefs.collaborationRoles);
+  const writerMode = strictLocked ? 'review' : hasWriteRole(prefs.collaborationRoles) ? 'code' : 'review';
+
+  // Phase 1: Parallel module writers
+  const writerResults = await Promise.all(
+    rawWriters.map(async (w, idx) => {
+      const name = String(w.name || `writer-${idx + 1}`).trim() || `writer-${idx + 1}`;
+      const scopedTask =
+        (goal ? `Overall Swarm Goal: ${goal}\n\n` : '') +
+        `Your Worker Role: ${name}\n` +
+        `Assigned Write Scope: [${w.allowed_paths.join(', ')}]\n\n` +
+        `Task:\n${String(w.task || '').trim()}`;
+      try {
+        const res = await runDeepSeekAgent({
+          task: scopedTask,
+          workspace_dir: rootDir,
+          mode: writerMode,
+          model: w.model,
+          thinking: w.thinking,
+          max_steps: w.max_steps,
+          session_id: w.session_id,
+          allowed_paths: w.allowed_paths,
+          worker_name: name,
+        });
+        return { name, ok: !res.structuredContent?.error, ...res.structuredContent };
+      } catch (err) {
+        return {
+          name,
+          ok: false,
+          error: String(err?.message || err),
+          reply: '',
+          filesChanged: [],
+          steps: 0,
+          usage: null,
+        };
+      }
+    }),
+  );
+
+  const combinedFilesChanged = Array.from(
+    new Set(writerResults.flatMap((r) => (Array.isArray(r.filesChanged) ? r.filesChanged : []))),
+  );
+  const swarmUsage = emptyUsageTotals();
+  for (const r of writerResults) {
+    if (r.usage) accumulateUsage(swarmUsage, r.usage);
+  }
+
+  // Phase 2: Centralized 1..2 read-only reviewer/tester agent(s) (Many-to-One fan-in)
+  const shouldReview = typeof args.auto_review === 'boolean' ? args.auto_review : swPrefs.autoReview;
+  const rawReviewers = Array.isArray(args.reviewers) ? args.reviewers : [];
+  let reviewerSpecs = [];
+  if (rawReviewers.length > 0) {
+    if (rawReviewers.length > swPrefs.maxReviewers) {
+      throw new Error(
+        `Requested ${rawReviewers.length} reviewers, but Control Center swarm.maxReviewers is ${swPrefs.maxReviewers} (max 2).`,
+      );
+    }
+    reviewerSpecs = rawReviewers;
+  } else if (shouldReview) {
+    reviewerSpecs = [
+      {
+        name: 'central-reviewer',
+        task:
+          'Review all changes produced by the parallel writers for cross-module integration bugs, contract mismatches, edge cases, and regressions. ' +
+          (prefs.allowRunCheck
+            ? 'Run relevant allowlisted verification checks via run_check and report exact failures.'
+            : 'Inspect git_inspect(diff) and modified files directly and list concrete file:line findings.'),
+      },
+    ];
+  }
+
+  let gitStatPreview = '';
+  try {
+    gitStatPreview = gitInspectWorkspace(rootDir, { action: 'status' });
+  } catch {
+    gitStatPreview = '';
+  }
+
+  const writerDigest = writerResults
+    .map(
+      (r) =>
+        `### Writer: ${r.name} (${r.ok ? 'OK' : 'ERROR'}, ${r.steps || 0} step(s), session_id=${r.session_id || 'n/a'})\n` +
+        `Files modified: ${r.filesChanged?.length ? r.filesChanged.join(', ') : '(none)'}\n` +
+        `${r.error ? `Error: ${r.error}\n` : ''}` +
+        `${String(r.reply || '').slice(0, 2500)}`,
+    )
+    .join('\n\n');
+
+  const reviewerResults = reviewerSpecs.length
+    ? await Promise.all(
+        reviewerSpecs.map(async (rev, idx) => {
+          const name = String(rev?.name || `reviewer-${idx + 1}`).trim() || `reviewer-${idx + 1}`;
+          const reviewTask =
+            (goal ? `Overall Swarm Goal: ${goal}\n\n` : '') +
+            `You are the centralized read-only reviewer/tester (${name}) auditing work from ${writerResults.length} parallel writer(s).\n` +
+            `Combined modified files: ${combinedFilesChanged.length ? combinedFilesChanged.join(', ') : '(none)'}\n` +
+            (gitStatPreview ? `\nCurrent git status:\n${gitStatPreview}\n` : '') +
+            `\nParallel Writer Reports:\n${writerDigest}\n\n` +
+            `Review Instructions:\n${String(rev?.task || 'Audit integration, edge cases, and correctness; return prioritized file:line findings.').trim()}`;
+          try {
+            const res = await runDeepSeekAgent({
+              task: reviewTask,
+              workspace_dir: rootDir,
+              mode: 'review',
+              model: rev?.model,
+              thinking: rev?.thinking,
+              max_steps: rev?.max_steps,
+              worker_name: name,
+            });
+            if (res.structuredContent?.usage) accumulateUsage(swarmUsage, res.structuredContent.usage);
+            return { name, ok: !res.structuredContent?.error, ...res.structuredContent };
+          } catch (err) {
+            return {
+              name,
+              ok: false,
+              error: String(err?.message || err),
+              reply: '',
+              steps: 0,
+              usage: null,
+            };
+          }
+        }),
+      )
+    : [];
+
+  const sections = [
+    `[DeepSeek Swarm (Many-to-One): ${writerResults.length} parallel writer(s) -> ${reviewerResults.length} centralized reviewer(s)${strictLocked ? ' — read-only-strict lock active' : ''}]`,
+    `Combined files modified (${combinedFilesChanged.length}): ${combinedFilesChanged.length ? combinedFilesChanged.join(', ') : '(none)'}`,
+    '',
+    '## Parallel Writers',
+    ...writerResults.map(
+      (r) =>
+        `- **${r.name}** [${r.ok ? 'OK' : 'ERROR'}] (${r.steps || 0} step(s), session_id=\`${r.session_id || 'n/a'}\`) — files: ${
+          r.filesChanged?.length ? r.filesChanged.join(', ') : 'none'
+        }\n  ${r.error ? `Error: ${r.error}` : String(r.reply || '').slice(0, 1200)}`,
+    ),
+  ];
+
+  if (reviewerResults.length) {
+    sections.push(
+      '',
+      '## Centralized Reviewer(s)',
+      ...reviewerResults.map(
+        (r) =>
+          `- **${r.name}** [${r.ok ? 'OK' : 'ERROR'}] (${r.steps || 0} step(s))\n  ${
+            r.error ? `Error: ${r.error}` : String(r.reply || '')
+          }`,
+      ),
+    );
+  }
+
+  return {
+    content: [{ type: 'text', text: sections.join('\n') }],
+    structuredContent: {
+      goal,
+      writerMode,
+      strictLocked,
+      filesChanged: combinedFilesChanged,
+      writers: writerResults,
+      reviewers: reviewerResults,
+      usage: swarmUsage,
     },
   };
 }
